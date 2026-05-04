@@ -1,0 +1,146 @@
+name: test-nodejs-middle
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: '3'
+
+x-node-service: &node-service
+  init: true
+  restart: unless-stopped
+  logging: *default-logging
+  security_opt:
+    - no-new-privileges:true
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: redis-server --save 60 1000 --loglevel warning
+    restart: unless-stopped
+    logging: *default-logging
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    hostname: rabbitmq
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS}
+    ports:
+      - '${DOCKER_BIND_HOST:-127.0.0.1}:${RABBITMQ_PORT}:5672'
+      - '${DOCKER_BIND_HOST:-127.0.0.1}:${RABBITMQ_MANAGEMENT_PORT}:15672'
+    healthcheck:
+      test: ['CMD', 'rabbitmq-diagnostics', '-q', 'ping']
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 768M
+
+  producer:
+    <<: *node-service
+    build:
+      context: .
+      dockerfile: docker/producer.Dockerfile
+    environment:
+      NODE_ENV: production
+      PRODUCER_HTTP_PORT: ${PRODUCER_HTTP_PORT}
+      RMQ_URL: ${RMQ_URL}
+      RMQ_QUEUE: ${RMQ_QUEUE}
+      RMQ_NOTIFICATION_PATTERN: ${RMQ_NOTIFICATION_PATTERN}
+      PRODUCER_API_KEY: ${PRODUCER_API_KEY:-}
+    ports:
+      - '${DOCKER_BIND_HOST:-127.0.0.1}:${PRODUCER_HTTP_PORT}:${PRODUCER_HTTP_PORT}'
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "require('http').get('http://127.0.0.1:'+process.env.PRODUCER_HTTP_PORT+'/health',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 512M
+
+  telegram:
+    <<: *node-service
+    build:
+      context: .
+      dockerfile: docker/telegram.Dockerfile
+    environment:
+      NODE_ENV: production
+      TELEGRAM_HTTP_PORT: ${TELEGRAM_HTTP_PORT}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID}
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN}
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "require('http').get('http://127.0.0.1:'+process.env.TELEGRAM_HTTP_PORT+'/health',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 384M
+
+  consumer:
+    <<: *node-service
+    build:
+      context: .
+      dockerfile: docker/consumer.Dockerfile
+    environment:
+      NODE_ENV: production
+      RMQ_URL: ${RMQ_URL}
+      RMQ_QUEUE: ${RMQ_QUEUE}
+      RMQ_NOTIFICATION_PATTERN: ${RMQ_NOTIFICATION_PATTERN}
+      RMQ_PREFETCH: ${RMQ_PREFETCH:-10}
+      TELEGRAM_SERVICE_BASE_URL: ${TELEGRAM_SERVICE_BASE_URL}
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN}
+      REDIS_URL: redis://redis:6379
+      IDEMPOTENCY_TTL_SECONDS: ${IDEMPOTENCY_TTL_SECONDS:-604800}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      telegram:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 512M
+
+volumes:
+  redis-data:
